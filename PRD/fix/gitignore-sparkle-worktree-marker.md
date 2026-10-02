@@ -1,3 +1,31 @@
+## Progress Update as of 2026-10-02 Pacific
+*(Most recent updates at top)*
+
+### Summary of changes since last update
+PR #84 was closed unmerged on 2026-09-18: the `.sparkle/` ignore rule itself landed on `main`
+separately as #83 (395ac12). Merged current `origin/main` into the branch and dropped this
+branch's now-duplicate `.sparkle/` block, so the branch's only remaining contribution is the
+regression test that asserts the rule is *committed* rather than supplied by a local exclude.
+
+### Detail of changes made:
+- `git merge origin/main` merged clean but left **two** `.sparkle/` rules in `.gitignore` —
+  ours (after `!.env.example`) and #83's (at the end). Git cannot see these as a conflict; they
+  are textually disjoint hunks. Removed ours and kept #83's, so `.gitignore` is now byte-identical
+  to `main`'s.
+- Kept `test/gitignore.test.ts`'s `check-ignore -v` / `.gitignore:`-prefix test. It still passes
+  against #83's rule and is the part of this branch `main` does not have: without it, a machine
+  carrying a local `.sparkle/` exclude passes a plain `check-ignore` on a checkout where the rule
+  was never committed.
+- PR #84 is CLOSED, so this work needs either a reopen or a fresh PR; nothing has been pushed.
+
+### Beads activity:
+- No state change.
+
+### Potential concerns to address:
+- The dedupe is uncommitted/unpushed as of this entry; `git status` shows `M .gitignore`.
+- Same class of silent duplication will recur for any later branch that re-adds a rule `main`
+  already has — git merges disjoint `.gitignore` hunks without complaint.
+
 ## Progress Update as of 2026-09-13 Pacific
 *(Most recent updates at top)*
 
