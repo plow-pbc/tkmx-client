@@ -2,14 +2,250 @@ import { execFileSync } from "node:child_process";
 import { resolveAgentsview } from "./agentsview";
 import { errMessage } from "./errors";
 
-const DEFAULT_TIMEOUT_MS = 180_000;  // 3 minutes — git integration can be slow
+// Best-effort and always a fixed 28-day window, so it does not need the usage
+// path's backfill-sized ceiling (see USAGE_MAX_BUFFER_BYTES in agentsview.ts).
 const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+
+const DEFAULT_TIMEOUT_MS = 180_000;  // 3 minutes — git integration can be slow
 
 export interface SessionStatsBlob {
   schema_version: number;
   totals?: { sessions_all?: number };
   [key: string]: unknown;
 }
+
+type PrivacyScalar = "number" | "string" | "boolean" | "null";
+type PrivacyRule =
+  | PrivacyScalar
+  | { readonly fields: Readonly<Record<string, PrivacyRule>> }
+  | { readonly list: PrivacyRule }
+  | { readonly map: PrivacyRule }
+  | { readonly oneOf: readonly PrivacyRule[] };
+
+const numberMap = { map: "number" } as const satisfies PrivacyRule;
+const nullableNumber = { oneOf: ["number", "null"] } as const satisfies PrivacyRule;
+const distributionBucket = {
+  fields: {
+    count: "number",
+    edge: { oneOf: ["null", { list: nullableNumber }] },
+  },
+} as const satisfies PrivacyRule;
+const scopedDistribution = {
+  fields: {
+    buckets: { oneOf: ["null", { list: distributionBucket }] },
+    mean: "number",
+  },
+} as const satisfies PrivacyRule;
+const scopedDistributionPair = {
+  fields: {
+    scope_all: scopedDistribution,
+    scope_human: scopedDistribution,
+  },
+} as const satisfies PrivacyRule;
+const percentiles = {
+  fields: { mean: "number", p50: "number", p90: "number" },
+} as const satisfies PrivacyRule;
+const money = { fields: { microdollars: "number" } } as const satisfies PrivacyRule;
+
+// A static allowlist rather than a generic JSON scrubber. If agentsview adds a
+// field, it stays local until this client has reviewed that field. Transcript,
+// prompt, message, tool input/output and file content have no route through
+// this schema.
+//
+// Scoped to fields the server actually consumes -- its aggregator's
+// SessionStatsBlob and ask_prompt's SESSION_FIELDS. agentsview also emits
+// `window`, `filters` and `code_attribution`, which no server path reads; they
+// are deliberately absent, so they stay on the machine rather than riding along
+// unused. Add a branch when a consumer lands, not before.
+// (`extra_homes_merged` is added by mergeSessionStats AFTER sanitization, so a
+// rule for it here would never be reached.)
+const SESSION_STATS_RULE = {
+  fields: {
+    schema_version: "number",
+    totals: {
+      fields: {
+        messages_total: "number",
+        sessions_all: "number",
+        sessions_automation: "number",
+        sessions_human: "number",
+        sessions_subagent: "number",
+        user_messages_total: "number",
+      },
+    },
+    agent_portfolio: {
+      fields: {
+        by_messages: numberMap,
+        by_messages_human: numberMap,
+        by_sessions: numberMap,
+        by_sessions_human: numberMap,
+        by_tokens: numberMap,
+        by_tokens_human: numberMap,
+        primary: "string",
+        primary_human: "string",
+      },
+    },
+    archetypes: {
+      fields: {
+        automation: "number",
+        deep: "number",
+        marathon: "number",
+        primary: "string",
+        primary_human: "string",
+        quick: "number",
+        standard: "number",
+      },
+    },
+    velocity: {
+      fields: {
+        first_response_seconds: percentiles,
+        messages_per_active_hour: "number",
+        turn_cycle_seconds: percentiles,
+      },
+    },
+    temporal: {
+      fields: {
+        hourly_utc: {
+          oneOf: [
+            "null",
+            { list: { fields: { sessions: "number", ts: "string", user_messages: "number" } } },
+          ],
+        },
+        reporter_timezone: "string",
+      },
+    },
+    cache_economics: {
+      fields: {
+        cache_hit_ratio: {
+          fields: {
+            buckets: { oneOf: ["null", { list: distributionBucket }] },
+            overall: "number",
+          },
+        },
+        claude_only: "boolean",
+        saved_vs_uncached: money,
+        spent: money,
+      },
+    },
+    distributions: {
+      fields: {
+        duration_minutes: scopedDistributionPair,
+        peak_context_tokens: {
+          fields: {
+            claude_only: "boolean",
+            null_count: "number",
+            scope_all: scopedDistribution,
+            scope_human: scopedDistribution,
+          },
+        },
+        tools_per_turn: scopedDistributionPair,
+        user_messages: scopedDistributionPair,
+      },
+    },
+    model_mix: { fields: { by_tokens: numberMap } },
+    tool_mix: { fields: { by_category: numberMap, total_calls: "number" } },
+    adoption: {
+      fields: {
+        adoption_scope: "string",
+        claude_only: "boolean",
+        distinct_skills: "number",
+        plan_mode_rate: "number",
+        subagents_per_session: "number",
+      },
+    },
+    outcomes: {
+      fields: {
+        avg_edit_churn: "number",
+        claude_only: "boolean",
+        compactions_per_session: "number",
+        failure: "number",
+        grade_distribution: numberMap,
+        success: "number",
+        tool_retry_rate: "number",
+        unknown: "number",
+      },
+    },
+    outcome_stats: {
+      fields: {
+        commits: "number",
+        files_changed: "number",
+        loc_added: "number",
+        loc_removed: "number",
+        prs_merged: "number",
+        prs_opened: "number",
+        repos_active: "number",
+      },
+    },
+    generated_at: "string",
+  },
+} as const satisfies PrivacyRule;
+
+function safeShortText(value: unknown, maxLength = 256): value is string {
+  return typeof value === "string"
+    && value.length <= maxLength
+    && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function sanitizeWithRule(value: unknown, rule: PrivacyRule): unknown {
+  if (typeof rule === "string") {
+    if (rule === "null") return value === null ? null : undefined;
+    if (rule === "number") return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+    if (rule === "boolean") return typeof value === "boolean" ? value : undefined;
+    return safeShortText(value) ? value : undefined;
+  }
+  if ("oneOf" in rule) {
+    for (const candidate of rule.oneOf) {
+      const sanitized = sanitizeWithRule(value, candidate);
+      if (sanitized !== undefined) return sanitized;
+    }
+    return undefined;
+  }
+  if ("list" in rule) {
+    if (!Array.isArray(value) || value.length > 1_000) return undefined;
+    const out: unknown[] = [];
+    for (const item of value) {
+      const sanitized = sanitizeWithRule(item, rule.list);
+      if (sanitized !== undefined) out.push(sanitized);
+    }
+    return out;
+  }
+  const record = asRecord(value);
+  if (!record) return undefined;
+  if ("map" in rule) {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(record)) {
+      if (!safeShortText(key, 128)) continue;
+      const sanitized = sanitizeWithRule(item, rule.map);
+      if (sanitized !== undefined) out[key] = sanitized;
+    }
+    return out;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, childRule] of Object.entries(rule.fields)) {
+    const sanitized = sanitizeWithRule(record[key], childRule);
+    if (sanitized !== undefined) out[key] = sanitized;
+  }
+  return out;
+}
+
+// Versions whose full field list has been read against this allowlist. An
+// unreviewed version is NOT a reason to upload nothing: the allowlist, not the
+// version, is what keeps an unreviewed field local, and failing closed on the
+// number would silently stop every upload the first time agentsview bumps its
+// schema — the silent skip REVIEW.md asks us to break loudly instead.
+const REVIEWED_SCHEMA_VERSIONS: ReadonlySet<number> = new Set([1, 2]);
+
+export function sanitizeSessionStats(value: unknown): SessionStatsBlob | null {
+  const record = asRecord(value);
+  if (!record || typeof record.schema_version !== "number") return null;
+  if (!REVIEWED_SCHEMA_VERSIONS.has(record.schema_version)) {
+    console.error(
+      `[session-stats] agentsview stats schema v${record.schema_version} has not been reviewed by`
+      + ` this client — uploading only the fields the allowlist already covers`,
+    );
+  }
+  return sanitizeWithRule(record, SESSION_STATS_RULE) as SessionStatsBlob;
+}
+
 
 // One extra agentsview home to fold into the stats blob. `dataDir` is the
 // isolated AGENT_VIEWER_DATA_DIR the usage path already synced for this home
@@ -20,6 +256,7 @@ export interface SessionStatsBlob {
 export interface ExtraStatsHome {
   name: string;
   dataDir: string;
+  agent: string;
 }
 
 type Adoption = Record<string, unknown> & {
@@ -93,8 +330,9 @@ function sumNumericInto(target: Record<string, unknown>, src: Record<string, unk
 //                          skill names, so a skill used in two homes cannot be
 //                          de-duplicated; max is an honest lower bound and
 //                          summing would inflate it.
+//   • temporal.hourly_utc  summed by timestamp (both counters are additive)
 //   • everything else      the primary home's value, unchanged. Distributions,
-//                          archetypes, velocity and temporal shapes do not
+//                          archetypes and velocity shapes do not
 //                          publish the weighting they were built from, so
 //                          there is nothing to combine them on.
 //
@@ -111,6 +349,32 @@ export function mergeSessionStats(
   const totals: Record<string, unknown> = { ...(asRecord(primary.totals) ?? {}) };
   for (const e of extras) sumNumericInto(totals, asRecord(e.totals));
   if (Object.keys(totals).length > 0) out.totals = totals as SessionStatsBlob["totals"];
+
+  const primaryTemporal = asRecord(primary.temporal);
+  const hourlyByTimestamp = new Map<string, { ts: string; sessions: number; user_messages: number }>();
+  for (const blob of [primary, ...extras]) {
+    const hourly = asRecord(blob.temporal)?.hourly_utc;
+    if (!Array.isArray(hourly)) continue;
+    for (const value of hourly) {
+      const row = asRecord(value);
+      const ts = typeof row?.ts === "string" ? row.ts : null;
+      const sessions = num(row?.sessions);
+      const userMessages = num(row?.user_messages);
+      if (ts === null || sessions === null || userMessages === null) continue;
+      const current = hourlyByTimestamp.get(ts);
+      hourlyByTimestamp.set(ts, {
+        ts,
+        sessions: (current?.sessions ?? 0) + sessions,
+        user_messages: (current?.user_messages ?? 0) + userMessages,
+      });
+    }
+  }
+  if (hourlyByTimestamp.size > 0) {
+    out.temporal = {
+      ...(primaryTemporal ?? {}),
+      hourly_utc: [...hourlyByTimestamp.values()].sort((a, b) => a.ts.localeCompare(b.ts)),
+    };
+  }
 
   const pmix = asRecord(primary.tool_mix);
   if (pmix) {
@@ -180,7 +444,7 @@ function runStats(
     return null;
   }
 
-  let parsed: SessionStatsBlob;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (err) {
@@ -188,11 +452,12 @@ function runStats(
     return null;
   }
 
-  if (!parsed || typeof parsed !== "object" || typeof parsed.schema_version !== "number") {
+  const sanitized = sanitizeSessionStats(parsed);
+  if (!sanitized) {
     console.error(`[session-stats] unexpected output shape${label}`);
     return null;
   }
-  return parsed;
+  return sanitized;
 }
 
 // collectSessionStats runs `agentsview stats --format json` and returns
@@ -243,7 +508,7 @@ export function collectSessionStats({
   for (const home of extraHomes) {
     const blob = runStats(
       bin,
-      args,
+      [...args, "--agent", home.agent],
       { ...process.env, AGENT_VIEWER_DATA_DIR: home.dataDir },
       ` (${home.name})`,
     );

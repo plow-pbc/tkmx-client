@@ -12,6 +12,7 @@ import {
   discoverAgents,
   syncAgentsview,
   resolveAgentsviewWith,
+  isExecutableFile,
 } from "../reporter/agentsview";
 import { writeFakeIndex } from "./fake-index";
 import { LAUNCHD_LABEL } from "../reporter/install";
@@ -165,6 +166,44 @@ function withLaunchdEnvironment(fn: () => void): void {
     else process.env.XPC_SERVICE_NAME = previous;
   }
 }
+
+// A real fleet machine emitted 1,259,935 bytes of `usage daily --json
+// --breakdown` for one agent over a 28-day window — past execFileSync's 1 MiB
+// default maxBuffer, which killed the whole report with ENOBUFS before it could
+// POST. The payload scales with distinct (date x model) rows in the window, not
+// with archive size, so a small machine can overrun it while a large one does not.
+//
+// Sized past 8 MiB on purpose, not just past the 1 MiB default. README's Backfill
+// section tells operators to run REPORT_DAYS=365 once, which at the observed
+// ~45 KB/day projects to ~15.7 MiB — so a single-digit-MiB ceiling fails the very
+// path the docs prescribe. A payload that only cleared 1 MiB would pass under a
+// ceiling too small for the backfill and prove nothing about it.
+//
+// The fake is node rather than sh so it can emit ~9 MiB without a per-row shell
+// loop; the sh version took seconds for a tenth of this.
+describe("collectAgentsviewUsage with a payload past the 8 MiB ceiling", () => {
+  it("reads a usage payload larger than a single-digit-MiB ceiling", () => {
+    withFakeAgentsview(
+      ["claude"],
+      () => `#!/usr/bin/env node
+if (process.argv[2] === "sync") process.exit(0);
+// ~9 MiB of valid JSON: one date, many model rows with padded names.
+const pad = "m".repeat(2048);
+const rows = [];
+for (let i = 0; i < 4200; i++) {
+  rows.push('{"modelName":"' + i + '-' + pad + '","inputTokens":1,"outputTokens":1}');
+}
+process.stdout.write('{"daily":[{"date":"2026-05-01","modelBreakdowns":[' + rows.join(",") + ']}]}\\n');
+`,
+      (fakeBin) => {
+        const usageByAgent = collectAgentsviewUsage(fakeBin, "20260501") as any;
+        assert.equal(usageByAgent.claude.length, 1, "the large payload must parse, not throw ENOBUFS");
+        assert.equal(usageByAgent.claude[0].date, "2026-05-01");
+        assert.equal(usageByAgent.claude[0].modelBreakdowns.length, 4200);
+      },
+    );
+  });
+});
 
 describe("collectAgentsviewUsage local agents", () => {
   it("collects whatever agents the index holds, syncing once first", () => {
@@ -420,9 +459,11 @@ echo '{"daily":[{"date":"2026-08-29","modelBreakdowns":[{"modelName":"gpt-5.6-so
       try {
         const calls = path.join(tmp, "calls.log");
         const bin = path.join(tmp, "fake-agentsview");
+        // Log only after the sync branch: a log written first races the timeout
+        // kill. So an absent log means usage never ran; the throw proves sync did.
         writeExec(bin, `#!/bin/sh
-echo "$*" >> "${calls}"
 if [ "$1" = "sync" ]; then ${testCase.syncBody}; fi
+echo "$*" >> "${calls}"
 echo '{"daily":[]}'
 `);
 
@@ -438,7 +479,7 @@ echo '{"daily":[]}'
           testCase.errorPattern,
           testCase.name,
         );
-        assert.deepEqual(fs.readFileSync(calls, "utf-8").trim().split("\n"), ["sync"]);
+        assert.equal(fs.existsSync(calls), false, `${testCase.name}: usage must not run after a failed sync`);
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
@@ -474,28 +515,28 @@ describe("resolveAgentsview", () => {
     }
   }
 
-  // Resolve exactly as production does — real filesystem, real env — but with
-  // the system-wide install locations opted out. Those are absolute paths that
-  // withIsolatedEnv cannot mask, so without this a developer (or agent) whose
-  // machine actually has agentsview at /usr/local/bin or /opt/homebrew/bin
-  // fails every case below that asserts absence. See builder-index-client-trk.
-  function resolveIsolated() {
-    const { resolveAgentsviewWith, isExecutableFile } = require("../reporter/agentsview");
-    return resolveAgentsviewWith({
-      platform: process.platform,
-      env: process.env,
-      isExecutable: isExecutableFile,
-      systemCandidates: [],
-    });
-  }
-
   function localBinCandidate(tmp) {
     return path.join(tmp, ".local", "bin", process.platform === "win32" ? "agentsview.exe" : "agentsview");
   }
 
+  // HOME/PATH isolation cannot reach the hard-coded system candidates
+  // (/opt/homebrew/bin, /usr/local/bin) — those are absolute, so on a host
+  // that really has agentsview installed there, any case expecting "not
+  // found" resolves the host's binary instead. Cases that assert a miss go
+  // through resolveAgentsviewWith with production's own executable check
+  // fenced to the sandbox, so they read the same on a dev box as in CI — and
+  // the cases that pin that check still exercise the real one.
+  function resolveSandboxed(tmp, env = {}) {
+    return resolveAgentsviewWith({
+      platform: process.platform,
+      env: { HOME: tmp, USERPROFILE: tmp, PATH: "", ...env },
+      isExecutable: (p) => p.startsWith(tmp + path.sep) && isExecutableFile(p),
+    });
+  }
+
   it("returns null when no candidate path exists", () => {
-    withIsolatedEnv(() => {
-      assert.equal(resolveIsolated(), null);
+    withIsolatedEnv((tmp) => {
+      assert.equal(resolveSandboxed(tmp), null);
     });
   });
 
@@ -503,7 +544,8 @@ describe("resolveAgentsview", () => {
     withIsolatedEnv((tmp) => {
       const fake = localBinCandidate(tmp);
       writeExec(fake);
-      assert.equal(resolveIsolated(), fake);
+      const { resolveAgentsview } = require("../reporter/agentsview");
+      assert.equal(resolveAgentsview(), fake);
     });
   });
 
@@ -513,14 +555,14 @@ describe("resolveAgentsview", () => {
       fs.mkdirSync(path.dirname(fake), { recursive: true });
       fs.writeFileSync(fake, "#!/bin/sh\n");
       fs.chmodSync(fake, 0o644); // not executable
-      assert.equal(resolveIsolated(), null);
+      assert.equal(resolveSandboxed(tmp), null);
     });
   });
 
   it("skips candidates that are directories, not files", () => {
     withIsolatedEnv((tmp) => {
       fs.mkdirSync(path.join(tmp, ".local", "bin", "agentsview"), { recursive: true });
-      assert.equal(resolveIsolated(), null);
+      assert.equal(resolveSandboxed(tmp), null);
     });
   });
 
@@ -531,7 +573,8 @@ describe("resolveAgentsview", () => {
       const candidate = localBinCandidate(tmp);
       writeExec(candidate);
       process.env.AGENTSVIEW_BIN = override;
-      assert.equal(resolveIsolated(), override);
+      const { resolveAgentsview } = require("../reporter/agentsview");
+      assert.equal(resolveAgentsview(), override);
     });
   });
 
@@ -540,7 +583,8 @@ describe("resolveAgentsview", () => {
       const candidate = localBinCandidate(tmp);
       writeExec(candidate);
       process.env.AGENTSVIEW_BIN = "/nonexistent/agentsview";
-      assert.equal(resolveIsolated(), candidate);
+      const { resolveAgentsview } = require("../reporter/agentsview");
+      assert.equal(resolveAgentsview(), candidate);
     });
   });
 
@@ -549,8 +593,8 @@ describe("resolveAgentsview", () => {
       const pathDir = path.join(tmp, "custom", "bin");
       const fake = path.join(pathDir, process.platform === "win32" ? "agentsview.exe" : "agentsview");
       writeExec(fake);
-      process.env.PATH = [pathDir, "/usr/bin", "/bin"].join(path.delimiter);
-      assert.equal(resolveIsolated(), fake);
+      const PATH = [pathDir, "/usr/bin", "/bin"].join(path.delimiter);
+      assert.equal(resolveSandboxed(tmp, { PATH }), fake);
     });
   });
 

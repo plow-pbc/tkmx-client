@@ -18,8 +18,5 @@ dist/
 .beads-credential-key
 .beads/proxieddb/
 
-# Sparkle agent worktrees get a .sparkle/ marker written by the app. Without
-# this, every agent worktree reads as dirty and worker teardown refuses with
-# "holds uncommitted changes". Ignoring it here makes the fix durable rather
-# than depending on a machine-local .git/info/exclude.
+# Sparkle agent worktree metadata (written by the desktop app, not repo content)
 .sparkle/
