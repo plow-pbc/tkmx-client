@@ -3,9 +3,9 @@
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
 > **Architecture in one line:** Issues live in a local Dolt database
-> (`.beads/dolt/`); cross-machine sync uses `bd dolt push/pull` (a
-> git-compatible protocol), stored under `refs/dolt/data` on your git
-> remote — separate from `refs/heads/*` where your code lives.
+> (`.beads/dolt/`). This repo is public, so records stay local unless
+> synced with `bd dolt push/pull` to an explicitly configured PRIVATE remote;
+> never push `refs/dolt/data` to this repo's origin.
 > `.beads/issues.jsonl` is a passive export, not the wire protocol.
 >
 > See [SYNC_CONCEPTS.md](https://github.com/gastownhall/beads/blob/main/docs/SYNC_CONCEPTS.md)
@@ -20,7 +20,6 @@ bd ready              # Find available work
 bd show <id>          # View issue details
 bd update <id> --claim  # Claim work atomically
 bd close <id>         # Complete work
-bd dolt push          # Push beads data to remote
 ```
 
 ## Non-Interactive Shell Commands
@@ -94,6 +93,9 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
    git push
    git status
    ```
+   Beads state is NOT carried by `git push`. This repo is PUBLIC: keep beads
+   records local, and only run `bd dolt pull` / `bd dolt push` against an
+   explicitly configured PRIVATE Dolt remote, never this repo's origin.
 5. **Hand off** - Summarize changes, validation, issue status, and any blocked sync/commit/push step
 
 **Critical rules:**

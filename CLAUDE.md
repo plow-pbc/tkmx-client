@@ -49,6 +49,9 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
    git push
    git status
    ```
+   Beads state is NOT carried by `git push`. This repo is PUBLIC: keep beads
+   records local, and only run `bd dolt pull` / `bd dolt push` against an
+   explicitly configured PRIVATE Dolt remote, never this repo's origin.
 5. **Hand off** - Summarize changes, validation, issue status, and any blocked sync/commit/push step
 
 **Critical rules:**
