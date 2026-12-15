@@ -157,6 +157,30 @@ function agentsviewDataDirFor(absConfigDir: string): string {
   return path.join(os.homedir(), ".agentsview-tkmx", hash);
 }
 
+// Where each agent keeps its sessions inside an EXTRA_*_CONFIGS home, and the
+// agentsview env var that points it there.
+const EXTRA_HOME_LAYOUTS: Record<string, { subdir: string; subdirEnvKey: string }> = {
+  claude: { subdir: "projects", subdirEnvKey: "CLAUDE_PROJECTS_DIR" },
+  codex: { subdir: "sessions", subdirEnvKey: "CODEX_SESSIONS_DIR" },
+  pi: { subdir: ".", subdirEnvKey: "PIEBALD_DIR" },
+  opencode: { subdir: ".", subdirEnvKey: "OPENCODE_DIR" },
+};
+
+function extraHomeSourceDir(absEntry: string, agent: string): string {
+  const { subdir } = EXTRA_HOME_LAYOUTS[agent];
+  return subdir === "." ? absEntry : path.join(absEntry, subdir);
+}
+
+// The env that confines agentsview to one extra home: its isolated store and
+// its own source dir. Every agentsview call for the home uses it, so none can
+// index the machine's default home into that store.
+function extraHomeEnv(absEntry: string, agent: string): Record<string, string> {
+  return {
+    AGENT_VIEWER_DATA_DIR: agentsviewDataDirFor(absEntry),
+    [EXTRA_HOME_LAYOUTS[agent].subdirEnvKey]: extraHomeSourceDir(absEntry, agent),
+  };
+}
+
 // The same extra homes the usage path collects, resolved to the isolated data
 // dirs collectExtraAgentsviewHomes already synced, for session_stats to RE-READ.
 //
@@ -175,9 +199,9 @@ function agentsviewDataDirFor(absConfigDir: string): string {
 function extraStatsHomes(agent: string, rawConfig: string): ExtraStatsHome[] {
   const homes: ExtraStatsHome[] = [];
   for (const absEntry of parseExtraConfigs(rawConfig)) {
-    const dataDir = agentsviewDataDirFor(absEntry);
-    if (!fs.existsSync(dataDir)) continue;
-    homes.push({ name: path.basename(absEntry) || absEntry, dataDir, agent });
+    const env = extraHomeEnv(absEntry, agent);
+    if (!fs.existsSync(env.AGENT_VIEWER_DATA_DIR)) continue;
+    homes.push({ name: path.basename(absEntry) || absEntry, agent, env });
   }
   return homes;
 }
@@ -195,28 +219,25 @@ function collectExtraAgentsviewHomes(
   bin: string,
   sinceStr: string,
   raw: string,
-  opts: { agent: string; subdir: string; subdirEnvKey: string },
+  agent: string,
 ): DailyUsage[] {
+  const { subdir } = EXTRA_HOME_LAYOUTS[agent];
   let daily: DailyUsage[] = [];
   for (const absEntry of parseExtraConfigs(raw)) {
     const name = path.basename(absEntry) || absEntry;
-    const subdirPath = opts.subdir === "." ? absEntry : path.join(absEntry, opts.subdir);
-    const expectedPathLabel = opts.subdir === "." ? "directory" : `${opts.subdir}/ subdir`;
-    if (!fs.existsSync(subdirPath)) {
-      throw new Error(`${opts.agent} (${name}) missing ${expectedPathLabel} at ${absEntry} — a configured EXTRA_${opts.agent.toUpperCase()}_CONFIGS home must be a valid ${opts.agent} home`);
+    const expectedPathLabel = subdir === "." ? "directory" : `${subdir}/ subdir`;
+    if (!fs.existsSync(extraHomeSourceDir(absEntry, agent))) {
+      throw new Error(`${agent} (${name}) missing ${expectedPathLabel} at ${absEntry} — a configured EXTRA_${agent.toUpperCase()}_CONFIGS home must be a valid ${agent} home`);
     }
-    const dataDir = agentsviewDataDirFor(absEntry);
-    fs.mkdirSync(dataDir, { recursive: true });
+    const env = extraHomeEnv(absEntry, agent);
+    fs.mkdirSync(env.AGENT_VIEWER_DATA_DIR, { recursive: true });
     let homeDaily: DailyUsage[];
     try {
-      homeDaily = collectAgentsviewAgentOnly(bin, sinceStr, opts.agent, {
-        AGENT_VIEWER_DATA_DIR: dataDir,
-        [opts.subdirEnvKey]: subdirPath,
-      });
+      homeDaily = collectAgentsviewAgentOnly(bin, sinceStr, agent, env);
     } catch (err) {
-      throw new Error(`${opts.agent} (${name}) usage collection failed: ${errMessage(err)}`);
+      throw new Error(`${agent} (${name}) usage collection failed: ${errMessage(err)}`);
     }
-    console.log(`  ${opts.agent} (${name}): ${homeDaily.length} days`);
+    console.log(`  ${agent} (${name}): ${homeDaily.length} days`);
     daily = daily.concat(homeDaily);
   }
   return daily;
@@ -420,18 +441,18 @@ async function main(): Promise<void> {
   // The EXTRA_*_CONFIGS names stay a fixed map because they're a documented
   // .env contract with per-agent home layouts, not a list of what's
   // collectable — an agent discovered in the index simply has no extras.
-  const EXTRA_HOMES: Record<string, { raw: string; subdir: string; subdirEnvKey: string }> = {
-    claude: { raw: EXTRA_CLAUDE_CONFIGS, subdir: "projects", subdirEnvKey: "CLAUDE_PROJECTS_DIR" },
-    codex: { raw: EXTRA_CODEX_CONFIGS, subdir: "sessions", subdirEnvKey: "CODEX_SESSIONS_DIR" },
-    pi: { raw: EXTRA_PI_CONFIGS, subdir: ".", subdirEnvKey: "PIEBALD_DIR" },
-    opencode: { raw: EXTRA_OPENCODE_CONFIGS, subdir: ".", subdirEnvKey: "OPENCODE_DIR" },
+  const EXTRA_HOMES: Record<string, string> = {
+    claude: EXTRA_CLAUDE_CONFIGS,
+    codex: EXTRA_CODEX_CONFIGS,
+    pi: EXTRA_PI_CONFIGS,
+    opencode: EXTRA_OPENCODE_CONFIGS,
   };
 
   // Union so a configured extra home is still collected when that agent has no
   // local sessions to be discovered from.
   const agents = [...new Set([
     ...Object.keys(localAgentsviewDaily),
-    ...Object.keys(EXTRA_HOMES).filter((a) => EXTRA_HOMES[a].raw),
+    ...Object.keys(EXTRA_HOMES).filter((a) => EXTRA_HOMES[a]),
   ])].sort();
   for (const agent of agents) {
     console.log(`  ${agent} (local): ${(localAgentsviewDaily[agent] || []).length} days`);
@@ -443,9 +464,8 @@ async function main(): Promise<void> {
   // rather than letting them collide on the server upsert.
   const agentsviewDaily = agents.map((agent) => {
     const local = localAgentsviewDaily[agent] || [];
-    const extra = EXTRA_HOMES[agent];
-    if (!extra) return local;
-    return local.concat(collectExtraAgentsviewHomes(agentsviewBin, sinceStr, extra.raw, { agent, ...extra }));
+    if (!(agent in EXTRA_HOMES)) return local;
+    return local.concat(collectExtraAgentsviewHomes(agentsviewBin, sinceStr, EXTRA_HOMES[agent], agent));
   });
 
   const openaiDaily = await collectOpenAIUsage(sinceStr);

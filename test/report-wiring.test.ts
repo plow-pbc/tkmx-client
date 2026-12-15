@@ -69,7 +69,7 @@ test("extra Claude and Codex configs reach session stats, not just the token pat
   // It must still reach the token path (the pre-existing behaviour).
   assert.match(
     SRC,
-    /raw:\s*EXTRA_CLAUDE_CONFIGS/,
+    /claude:\s*EXTRA_CLAUDE_CONFIGS/,
     "EXTRA_CLAUDE_CONFIGS must still feed the usage/token collection",
   );
   // And it must ALSO reach the stats blob.
@@ -84,12 +84,13 @@ test("extra Claude and Codex configs reach session stats, not just the token pat
     "collectSessionStats must receive extraHomes, or every stats panel silently " +
       "excludes the configured extra homes",
   );
-  // The stats homes must be resolved through the SAME data-dir function the
-  // usage path syncs into — a second, independent path would drift.
-  assert.match(
-    SRC,
-    /function extraStatsHomes[\s\S]*?agentsviewDataDirFor\(/,
-    "extraStatsHomes must resolve dirs via agentsviewDataDirFor, the same " +
-      "function collectExtraAgentsviewHomes syncs into",
-  );
+  // Both paths must confine agentsview through the SAME env builder: a stats
+  // call given only the data dir indexes the default home into that store.
+  for (const fn of ["extraStatsHomes", "collectExtraAgentsviewHomes"]) {
+    assert.match(
+      SRC,
+      new RegExp(`function ${fn}[\\s\\S]*?extraHomeEnv\\(`),
+      `${fn} must build its agentsview env via extraHomeEnv`,
+    );
+  }
 });
