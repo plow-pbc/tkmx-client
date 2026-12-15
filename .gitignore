@@ -12,5 +12,11 @@ node_modules/
 dist/
 *.tsbuildinfo
 
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+
 # Sparkle agent worktree metadata (written by the desktop app, not repo content)
 .sparkle/
