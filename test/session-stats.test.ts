@@ -108,20 +108,23 @@ test("collectSessionStats returns null on non-JSON output", () => {
 //   merged   (10+2)/250 = 0.048           (2+1)/250 = 0.012
 // so a test asserting 0.048 cannot pass by returning either home alone.
 function usePerDataDirAgentsview(): void {
-  if (process.platform !== "win32") {
-    process.env.AGENTSVIEW_BIN = path.join(__dirname, "fixtures", "fake-agentsview-per-datadir");
-    return;
-  }
   const preload = path.join(tmpHome, "per-datadir-preload.cjs");
   fs.writeFileSync(
     preload,
     `const path = require("path");
 if (path.basename(process.argv[1] || "") !== "stats") return;
-const extra = String(process.env.AGENT_VIEWER_DATA_DIR || "").includes("extra-home");
+const dataDir = process.env.AGENT_VIEWER_DATA_DIR || "";
+if (dataDir.includes("broken-home")) {
+  console.error("cannot open database");
+  process.exit(2);
+}
+const extra = dataDir.includes("extra-home");
 if (extra && !process.argv.some((arg, i) => arg === "--agent" && process.argv[i + 1] === "codex")) {
   console.error("extra Codex stats were not filtered to codex");
   process.exit(3);
 }
+// Without its sessions dir, a real agentsview indexes the default ~/.codex
+// into this home's store, and later usage reads count those sessions again.
 if (extra && !process.env.CODEX_SESSIONS_DIR) {
   console.error("extra Codex stats ran without the home's CODEX_SESSIONS_DIR");
   process.exit(4);
@@ -136,82 +139,48 @@ process.exit(0);
   process.env.NODE_OPTIONS = `--require=${preload}`;
 }
 
-test("collectSessionStats folds an extra home's data dir into the blob", () => {
-  usePerDataDirAgentsview();
-  const { collectSessionStats } = require("../reporter/session-stats");
-  const out = collectSessionStats({
-    sinceDays: 28,
-    extraHomes: [{ name: "acct", agent: "codex", env: { AGENT_VIEWER_DATA_DIR: "/tmp/extra-home-acct", CODEX_SESSIONS_DIR: "/tmp/acct/sessions" } }],
-  });
-  assert.ok(out);
-  // Counts are summed across both homes.
-  assert.equal(out.totals.sessions_all, 250);
-  assert.equal(out.totals.messages_total, 2500);
-  assert.equal(out.tool_mix.by_category.Bash, 120);
-  assert.equal(out.tool_mix.by_category.Task, 12);
-  assert.equal(out.tool_mix.total_calls, 132);
-  // Rates are RECOMPUTED from recovered denominators, not averaged and not
-  // taken from either home. 0.045 would be the naive mean; 0.05 / 0.04 the
-  // unmerged inputs — all three are wrong and all three are excluded here.
-  assert.equal(out.adoption.subagents_per_session, 12 / 250);
-  assert.equal(out.adoption.plan_mode_rate, 3 / 250);
-  assert.notEqual(out.adoption.subagents_per_session, 0.05);
-  assert.notEqual(out.adoption.subagents_per_session, 0.045);
-  // distinct_skills is a count, not a name list — max is the honest bound.
-  assert.equal(out.adoption.distinct_skills, 7);
-  assert.equal(out.adoption.adoption_scope, "merged:2");
-  assert.equal(out.extra_homes_merged, 1);
-});
+const readableHome = { name: "acct", agent: "codex", env: { AGENT_VIEWER_DATA_DIR: "/tmp/extra-home-acct", CODEX_SESSIONS_DIR: "/tmp/acct/sessions" } };
+const brokenHome = { name: "broken", agent: "codex", env: { AGENT_VIEWER_DATA_DIR: "/tmp/broken-home-acct", CODEX_SESSIONS_DIR: "/tmp/broken/sessions" } };
 
-test("collectSessionStats without extra homes returns the primary blob untouched", () => {
-  usePerDataDirAgentsview();
-  const { collectSessionStats } = require("../reporter/session-stats");
-  const out = collectSessionStats({ sinceDays: 28 });
-  assert.ok(out);
-  assert.equal(out.totals.sessions_all, 200);
-  assert.equal(out.adoption.subagents_per_session, 0.05);
-  // No merge happened, so no merge bookkeeping is invented.
-  assert.equal(out.extra_homes_merged, undefined);
-  assert.equal(out.adoption.adoption_scope, undefined);
-});
-
-test("an unreadable extra home is skipped, and the primary blob survives intact", () => {
-  // The resilience claim: unlike the usage path (where a missing home is fatal
-  // because a partial TOTAL would post as success), a stats home that cannot be
-  // read must degrade to exactly the blob returned before extraHomes existed.
-  // Losing a whole report over a best-effort field would be the worse trade.
-  usePerDataDirAgentsview();
-  const { collectSessionStats } = require("../reporter/session-stats");
-  const out = collectSessionStats({
-    sinceDays: 28,
-    extraHomes: [{ name: "broken", agent: "codex", env: { AGENT_VIEWER_DATA_DIR: "/tmp/broken-home-acct", CODEX_SESSIONS_DIR: "/tmp/broken/sessions" } }],
+// A home that cannot be read is skipped, never fatal: unlike the usage path
+// (where a partial TOTAL would post as success), a failed stats home degrades
+// to exactly the primary blob, and a sibling that reads fine still merges.
+for (const tc of [
+  { name: "no extra homes", homes: [], merged: undefined },
+  { name: "a readable extra home", homes: [readableHome], merged: 1 },
+  { name: "an unreadable extra home", homes: [brokenHome], merged: undefined },
+  { name: "an unreadable home beside a readable one", homes: [brokenHome, readableHome], merged: 1 },
+]) {
+  test(`collectSessionStats with ${tc.name}`, () => {
+    usePerDataDirAgentsview();
+    const { collectSessionStats } = require("../reporter/session-stats");
+    const out = collectSessionStats({ sinceDays: 28, extraHomes: tc.homes });
+    assert.ok(out, "a failed extra home must not null out the whole blob");
+    assert.equal(out.extra_homes_merged, tc.merged);
+    if (!tc.merged) {
+      // Identical to the primary blob: nothing merged, nothing invented.
+      assert.equal(out.totals.sessions_all, 200);
+      assert.equal(out.tool_mix.total_calls, 110);
+      assert.equal(out.adoption.subagents_per_session, 0.05);
+      assert.equal(out.adoption.adoption_scope, undefined);
+      return;
+    }
+    // Counts are summed across both homes.
+    assert.equal(out.totals.sessions_all, 250);
+    assert.equal(out.totals.messages_total, 2500);
+    assert.equal(out.tool_mix.by_category.Bash, 120);
+    assert.equal(out.tool_mix.by_category.Task, 12);
+    assert.equal(out.tool_mix.total_calls, 132);
+    // Rates are RECOMPUTED from recovered denominators, not averaged and not
+    // taken from either home. 0.045 would be the naive mean; 0.05 / 0.04 the
+    // unmerged inputs — all three are wrong and all three are excluded here.
+    assert.equal(out.adoption.subagents_per_session, 12 / 250);
+    assert.equal(out.adoption.plan_mode_rate, 3 / 250);
+    // distinct_skills is a count, not a name list — max is the honest bound.
+    assert.equal(out.adoption.distinct_skills, 7);
+    assert.equal(out.adoption.adoption_scope, "merged:2");
   });
-  assert.ok(out, "a failed extra home must not null out the whole blob");
-  // Identical to the no-extras case: nothing merged, nothing invented.
-  assert.equal(out.totals.sessions_all, 200);
-  assert.equal(out.tool_mix.total_calls, 110);
-  assert.equal(out.adoption.subagents_per_session, 0.05);
-  assert.equal(out.extra_homes_merged, undefined);
-  assert.equal(out.adoption.adoption_scope, undefined);
-});
-
-test("a good extra home is still merged when a sibling home fails", () => {
-  // One broken, one fine: the working home must still reach the blob, or a
-  // single bad store would silently erase every other configured one.
-  usePerDataDirAgentsview();
-  const { collectSessionStats } = require("../reporter/session-stats");
-  const out = collectSessionStats({
-    sinceDays: 28,
-    extraHomes: [
-      { name: "broken", agent: "codex", env: { AGENT_VIEWER_DATA_DIR: "/tmp/broken-home-acct", CODEX_SESSIONS_DIR: "/tmp/broken/sessions" } },
-      { name: "acct", agent: "codex", env: { AGENT_VIEWER_DATA_DIR: "/tmp/extra-home-acct", CODEX_SESSIONS_DIR: "/tmp/acct/sessions" } },
-    ],
-  });
-  assert.ok(out);
-  assert.equal(out.extra_homes_merged, 1, "only the readable home merged");
-  assert.equal(out.totals.sessions_all, 250);
-  assert.equal(out.adoption.subagents_per_session, 12 / 250);
-});
+}
 
 test("recoverSessionCount inverts the rate, and refuses when it cannot", () => {
   const { recoverSessionCount } = require("../reporter/session-stats");

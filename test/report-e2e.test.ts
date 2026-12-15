@@ -637,6 +637,16 @@ for (const tc of [
           `expected a ${tc.agent} usage call with ${tc.subdirEnvKey}=${sourcePath(home)}, got:\n${usageCalls.join("\n")}`,
         );
       }
+      // Session stats re-read the Claude and Codex homes under the same env: a
+      // stats call missing the source dir syncs the default home into the store.
+      const statsCalls = argvLines.filter((l) => l.startsWith("stats\t") && l.includes(`--agent\t${tc.agent}`));
+      for (const home of [homeA, homeB]) {
+        assert.equal(
+          statsCalls.some((l) => l.includes(`${tc.subdirEnvKey}=${sourcePath(home)}`)),
+          tc.agent === "claude" || tc.agent === "codex",
+          `${tc.agent} stats calls for ${sourcePath(home)}:\n${statsCalls.join("\n")}`,
+        );
+      }
     } finally {
       fs.rmSync(extraRoot, { recursive: true, force: true });
       ctx.cleanup();
