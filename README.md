@@ -465,7 +465,7 @@ Deriving the list from the index rather than naming agents means whatever agents
 
 When `EXTRA_CLAUDE_CONFIGS`, `EXTRA_CODEX_CONFIGS`, `EXTRA_PI_CONFIGS`, or `EXTRA_OPENCODE_CONFIGS` is set, the reporter runs one agentsview invocation per extra home, each with its own `AGENT_VIEWER_DATA_DIR` (under `~/.agentsview-tkmx/<hash>/`) and the matching source dir env — `CLAUDE_PROJECTS_DIR` (`<home>/projects`) for Claude, `CODEX_SESSIONS_DIR` (`<home>/sessions`) for Codex, `PIEBALD_DIR` (`<home>`) for Pi, and `OPENCODE_DIR` (`<home>`) for OpenCode. This keeps each home in its own isolated sqlite — incremental sync works per-home and the local machine's `~/.agentsview/sessions.db` stays clean.
 
-The reporter merges daily token-usage rows from every discovered agent, plus the OpenAI platform and OpenClaw collectors, client-side into `body.data` and POSTs them to the Tokenmaxxing server. Cursor stats and session stats ship in separate body fields (`cursor_stats`, `session_stats`) — they are wholesale-replaced rolling-window blobs, not per-day token rows. Each report replaces previous data for the same machine and date range, so re-syncs are safe and idempotent.
+The reporter merges daily token-usage rows from every discovered agent, plus the OpenAI platform and OpenClaw collectors, client-side into `body.data` and POSTs them to the Tokenmaxxing server. Cursor stats and session stats ship in separate body fields (`cursor_stats`, `session_stats`) — they are wholesale-replaced rolling-window blobs, not per-day token rows. Each report replaces this machine's rows per day and source, but never with a smaller total, so a re-sync from pruned local history can't lower what the server already holds; a source the report leaves out keeps its rows.
 
 ## Logs
 
