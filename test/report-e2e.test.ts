@@ -630,12 +630,17 @@ for (const tc of [
       // (a wrong-path scan that still returned 1000 would also sum). Assert
       // agentsview was invoked for this agent with its env key at BOTH homes.
       const argvLines = fs.readFileSync(ctx.argvLog, "utf-8").trim().split("\n");
-      const usageCalls = argvLines.filter((l) => l.startsWith("usage\t") && l.includes(`--agent\t${tc.agent}`));
-      for (const home of [homeA, homeB]) {
-        assert.ok(
-          usageCalls.some((l) => l.includes(`${tc.subdirEnvKey}=${sourcePath(home)}`)),
-          `expected a ${tc.agent} usage call with ${tc.subdirEnvKey}=${sourcePath(home)}, got:\n${usageCalls.join("\n")}`,
-        );
+      // Session stats re-read the Claude and Codex homes under the same env: a
+      // stats call missing the source dir syncs the default home into the store.
+      for (const [command, expected] of [
+        ["usage", true],
+        ["stats", tc.agent === "claude" || tc.agent === "codex"],
+      ] as const) {
+        const calls = argvLines.filter((l) => l.startsWith(`${command}\t`) && l.includes(`--agent\t${tc.agent}`));
+        for (const home of [homeA, homeB]) {
+          const source = `${tc.subdirEnvKey}=${sourcePath(home)}`;
+          assert.equal(calls.some((l) => l.includes(source)), expected, `${tc.agent} ${command} calls for ${source}:\n${calls.join("\n")}`);
+        }
       }
     } finally {
       fs.rmSync(extraRoot, { recursive: true, force: true });

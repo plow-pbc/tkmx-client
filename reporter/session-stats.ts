@@ -247,16 +247,16 @@ export function sanitizeSessionStats(value: unknown): SessionStatsBlob | null {
 }
 
 
-// One extra agentsview home to fold into the stats blob. `dataDir` is the
-// isolated AGENT_VIEWER_DATA_DIR the usage path already synced for this home
-// (see collectExtraAgentsviewHomes in report.ts) — this only ever RE-READS it.
-// It must never sync: agentsview's write path deadlocks under launchd (see
-// syncAgentsview in agentsview.ts) and session stats must not be able to hang
-// the report.
+// One extra agentsview home to fold into the stats blob. `env` is the same
+// isolating env the usage path synced this home with (extraHomeEnv in
+// report.ts): its AGENT_VIEWER_DATA_DIR plus the agent's source dir. Both are
+// needed: `stats` can start a daemon that indexes whatever sources it sees, and
+// without the source dir that is the machine's default home, which then lands
+// in this home's store and is counted again by every later usage read.
 export interface ExtraStatsHome {
   name: string;
-  dataDir: string;
   agent: string;
+  env: Record<string, string>;
 }
 
 type Adoption = Record<string, unknown> & {
@@ -509,7 +509,7 @@ export function collectSessionStats({
     const blob = runStats(
       bin,
       [...args, "--agent", home.agent],
-      { ...process.env, AGENT_VIEWER_DATA_DIR: home.dataDir },
+      { ...process.env, ...home.env },
       ` (${home.name})`,
     );
     if (blob) extras.push(blob);

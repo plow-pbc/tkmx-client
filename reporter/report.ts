@@ -157,36 +157,34 @@ function agentsviewDataDirFor(absConfigDir: string): string {
   return path.join(os.homedir(), ".agentsview-tkmx", hash);
 }
 
-// The same extra homes the usage path collects, resolved to the isolated data
-// dirs collectExtraAgentsviewHomes already synced, for session_stats to RE-READ.
-//
-// Why this exists: extra config homes used to reach the token totals only.
-// collectSessionStats took no data-dir argument, so every stats panel
-// (subagents/session, plan mode, tool mix) silently described just the default
-// ~/.claude home while the operator had explicitly configured more. Tokens
-// counted the extra home; the panels did not — a blind spot that looked
-// authoritative. Deriving both from parseExtraConfigs + agentsviewDataDirFor
-// keeps them from drifting apart again.
-//
-// Only dirs that already exist are returned: they are created and synced
-// earlier in the same run by collectExtraAgentsviewHomes, so a missing one
-// means that home was not collected and there is nothing to read. Nothing here
-// syncs — see ExtraStatsHome.
-function extraStatsHomes(agent: string, rawConfig: string): ExtraStatsHome[] {
-  const homes: ExtraStatsHome[] = [];
-  for (const absEntry of parseExtraConfigs(rawConfig)) {
-    const dataDir = agentsviewDataDirFor(absEntry);
-    if (!fs.existsSync(dataDir)) continue;
-    homes.push({ name: path.basename(absEntry) || absEntry, dataDir, agent });
-  }
-  return homes;
+// The EXTRA_*_CONFIGS homes per agent: a documented .env contract, with where
+// that agent keeps its sessions inside a home and the agentsview env var that
+// points it there. An agent discovered in the index simply has no extras.
+const EXTRA_HOMES: Record<string, { raw: string; subdir: string; subdirEnvKey: string }> = {
+  claude: { raw: EXTRA_CLAUDE_CONFIGS, subdir: "projects", subdirEnvKey: "CLAUDE_PROJECTS_DIR" },
+  codex: { raw: EXTRA_CODEX_CONFIGS, subdir: "sessions", subdirEnvKey: "CODEX_SESSIONS_DIR" },
+  pi: { raw: EXTRA_PI_CONFIGS, subdir: ".", subdirEnvKey: "PIEBALD_DIR" },
+  opencode: { raw: EXTRA_OPENCODE_CONFIGS, subdir: ".", subdirEnvKey: "OPENCODE_DIR" },
+};
+
+// The env that confines agentsview to one extra home: its isolated store and
+// its own source dir. Without the source dir, a daemon agentsview starts syncs
+// the machine's default home into that store, and every later read of the
+// store counts those sessions again.
+function extraHomeEnv(absEntry: string, agent: string): Record<string, string> {
+  const { subdir, subdirEnvKey } = EXTRA_HOMES[agent];
+  return {
+    AGENT_VIEWER_DATA_DIR: agentsviewDataDirFor(absEntry),
+    [subdirEnvKey]: path.join(absEntry, subdir),
+  };
 }
 
 // Collect usage from extra AgentsView-backed homes beyond the local scan:
 // Claude projects, Codex sessions, Pi root data dirs, and OpenCode root data
 // dirs. Each entry is validated against the descriptor's expected directory,
 // synced into an isolated data dir (so it can't contaminate the local
-// sessions.db), and returned for the caller to fold into the matching source.
+// sessions.db), and returned for the caller to fold into the matching source,
+// along with the collected homes for session stats to re-read.
 // A configured home that can't be collected — missing expected directory, or any
 // agentsview failure — is fatal: the operator listed it, so the run aborts
 // rather than POST a silently partial total as success (the original cause of
@@ -194,32 +192,30 @@ function extraStatsHomes(agent: string, rawConfig: string): ExtraStatsHome[] {
 function collectExtraAgentsviewHomes(
   bin: string,
   sinceStr: string,
-  raw: string,
-  opts: { agent: string; subdir: string; subdirEnvKey: string },
-): DailyUsage[] {
+  agent: string,
+): { daily: DailyUsage[]; homes: ExtraStatsHome[] } {
+  const { raw, subdir, subdirEnvKey } = EXTRA_HOMES[agent];
   let daily: DailyUsage[] = [];
+  const homes: ExtraStatsHome[] = [];
   for (const absEntry of parseExtraConfigs(raw)) {
     const name = path.basename(absEntry) || absEntry;
-    const subdirPath = opts.subdir === "." ? absEntry : path.join(absEntry, opts.subdir);
-    const expectedPathLabel = opts.subdir === "." ? "directory" : `${opts.subdir}/ subdir`;
-    if (!fs.existsSync(subdirPath)) {
-      throw new Error(`${opts.agent} (${name}) missing ${expectedPathLabel} at ${absEntry} — a configured EXTRA_${opts.agent.toUpperCase()}_CONFIGS home must be a valid ${opts.agent} home`);
+    const env = extraHomeEnv(absEntry, agent);
+    if (!fs.existsSync(env[subdirEnvKey])) {
+      const expected = subdir === "." ? "directory" : `${subdir}/ subdir`;
+      throw new Error(`${agent} (${name}) missing ${expected} at ${absEntry} — a configured EXTRA_${agent.toUpperCase()}_CONFIGS home must be a valid ${agent} home`);
     }
-    const dataDir = agentsviewDataDirFor(absEntry);
-    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(env.AGENT_VIEWER_DATA_DIR, { recursive: true });
     let homeDaily: DailyUsage[];
     try {
-      homeDaily = collectAgentsviewAgentOnly(bin, sinceStr, opts.agent, {
-        AGENT_VIEWER_DATA_DIR: dataDir,
-        [opts.subdirEnvKey]: subdirPath,
-      });
+      homeDaily = collectAgentsviewAgentOnly(bin, sinceStr, agent, env);
     } catch (err) {
-      throw new Error(`${opts.agent} (${name}) usage collection failed: ${errMessage(err)}`);
+      throw new Error(`${agent} (${name}) usage collection failed: ${errMessage(err)}`);
     }
-    console.log(`  ${opts.agent} (${name}): ${homeDaily.length} days`);
+    console.log(`  ${agent} (${name}): ${homeDaily.length} days`);
     daily = daily.concat(homeDaily);
+    homes.push({ name, agent, env });
   }
-  return daily;
+  return { daily, homes };
 }
 
 interface MachineConfig {
@@ -417,16 +413,6 @@ async function main(): Promise<void> {
 
   const localAgentsviewDaily = collectAgentsviewUsage(agentsviewBin, sinceStr);
 
-  // The EXTRA_*_CONFIGS names stay a fixed map because they're a documented
-  // .env contract with per-agent home layouts, not a list of what's
-  // collectable — an agent discovered in the index simply has no extras.
-  const EXTRA_HOMES: Record<string, { raw: string; subdir: string; subdirEnvKey: string }> = {
-    claude: { raw: EXTRA_CLAUDE_CONFIGS, subdir: "projects", subdirEnvKey: "CLAUDE_PROJECTS_DIR" },
-    codex: { raw: EXTRA_CODEX_CONFIGS, subdir: "sessions", subdirEnvKey: "CODEX_SESSIONS_DIR" },
-    pi: { raw: EXTRA_PI_CONFIGS, subdir: ".", subdirEnvKey: "PIEBALD_DIR" },
-    opencode: { raw: EXTRA_OPENCODE_CONFIGS, subdir: ".", subdirEnvKey: "OPENCODE_DIR" },
-  };
-
   // Union so a configured extra home is still collected when that agent has no
   // local sessions to be discovered from.
   const agents = [...new Set([
@@ -441,11 +427,13 @@ async function main(): Promise<void> {
   // AgentsView-backed source so mergeDailyUsage sums same-(date,model,source)
   // rows before POST (see merge.ts for the canonical dedup/summing contract)
   // rather than letting them collide on the server upsert.
+  const extraHomes: ExtraStatsHome[] = [];
   const agentsviewDaily = agents.map((agent) => {
     const local = localAgentsviewDaily[agent] || [];
-    const extra = EXTRA_HOMES[agent];
-    if (!extra) return local;
-    return local.concat(collectExtraAgentsviewHomes(agentsviewBin, sinceStr, extra.raw, { agent, ...extra }));
+    if (!(agent in EXTRA_HOMES)) return local;
+    const extra = collectExtraAgentsviewHomes(agentsviewBin, sinceStr, agent);
+    extraHomes.push(...extra.homes);
+    return local.concat(extra.daily);
   });
 
   const openaiDaily = await collectOpenAIUsage(sinceStr);
@@ -532,10 +520,7 @@ async function main(): Promise<void> {
 
     if (currentState.session_stats_on) {
       console.log("  Collecting session stats (agentsview)...");
-      const statsHomes = [
-        ...extraStatsHomes("claude", EXTRA_CLAUDE_CONFIGS),
-        ...extraStatsHomes("codex", EXTRA_CODEX_CONFIGS),
-      ];
+      const statsHomes = extraHomes.filter((h) => h.agent === "claude" || h.agent === "codex");
       if (statsHomes.length > 0) {
         console.log(`  Session stats: folding in ${statsHomes.length} extra home(s)`);
       }
