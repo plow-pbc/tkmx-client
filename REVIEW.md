@@ -1,5 +1,15 @@
 # Review instructions — tkmx-client
 
+## First priority: keep complexity down
+
+We're iterating fast toward product-market fit with few users, so simple code
+comes first. Flag:
+- feature creep and over-engineering: anything the change doesn't need;
+- repeated logic or facts that could have one owner (keep it DRY);
+- new conditionals and special cases where one general path would do;
+- regex or keyword rules that judge meaning: prefer a reusable model decision,
+  even at extra cost or latency.
+
 ## Cause-first bug fixes
 
 Fix at the cause; never with a workaround that leaves the cause in place. A guard or check at the boundary where the cause lives is a cause-level fix. If a fix adds a maintained path or net complexity, explain why removing the cause directly is insufficient. No stopgaps: they promote brittle, confusing, unreliable code. Ship the fix at the cause. Required rollout sequencing (staged removals, compatibility windows) and authorized incident containment, labeled with when it's removed, are not stopgaps. When the bug comes from a duplicated source or identity, remove the duplicate rather than bridging the two. Limits a REVIEW.md already records as accepted stay out of review unless the diff widens them.
